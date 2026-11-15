@@ -6,61 +6,92 @@ const NodeCache = require('node-cache');
 const app = express();
 const cache = new NodeCache({ stdTTL: 30 }); // 30秒キャッシュ
 
-// 外部サイトからのアクセスをすべて許可（特定ドメインに絞る場合は origin を指定）
 app.use(cors());
 
 const TARGET_HOST = 'zonsurvival.ddns.net';
-const TARGET_PORT = 25565; // Java版のデフォルトポート（別ポートなら変更してください）
+const JAVA_PORT = 25565;
+const BEDROCK_PORT = 19132;
 
-app.get('/api/status', async (req, res) => {
-    const cacheKey = `java:${TARGET_HOST}:${TARGET_PORT}`;
+app.get(['/', '/api/status'], async (req, res) => {
+    const cacheKey = `full:${TARGET_HOST}`;
     
     const cachedData = cache.get(cacheKey);
     if (cachedData) {
         return res.json({ cached: true, ...cachedData });
     }
 
-    try {
-        // Java版サーバーのステータスを取得（SRVレコード解決も自動実行）
-        const result = await util.status(TARGET_HOST, TARGET_PORT, {
-            timeout: 5000,
-            enableSRV: true
-        });
+    const [javaStatusRes, javaQueryRes, bedrockStatusRes] = await Promise.allSettled([
+        util.status(TARGET_HOST, JAVA_PORT, { timeout: 5000, enableSRV: true }),
+        util.queryFull(TARGET_HOST, JAVA_PORT, { timeout: 3000, enableSRV: true }),
+        util.statusBedrock(TARGET_HOST, BEDROCK_PORT, { timeout: 3000 })
+    ]);
 
-        const responseData = {
-            online: true,
-            host: TARGET_HOST,
-            port: TARGET_PORT,
-            motd: result.motd.clean,
-            version: result.version.name,
-            protocol: result.version.protocol,
-            players: {
-                online: result.players.online,
-                max: result.players.max,
-                // サーバー側が許可していればオンラインプレイヤー名とUUIDの配列が入る
-                list: result.players.sample || []
-            },
-            favicon: result.favicon || null, // Base64形式のサーバーアイコン画像
-            latency: result.roundTripLatency, // 応答速度(ms)
-            updatedAt: new Date().toISOString()
-        };
+    const javaOk = javaStatusRes.status === 'fulfilled';
+    const queryOk = javaQueryRes.status === 'fulfilled';
+    const bedrockOk = bedrockStatusRes.status === 'fulfilled';
 
-        cache.set(cacheKey, responseData);
-        res.json({ cached: false, ...responseData });
-
-    } catch (error) {
-        res.status(200).json({
+    if (!javaOk && !bedrockOk) {
+        return res.status(200).json({
             online: false,
             host: TARGET_HOST,
-            port: TARGET_PORT,
-            error: 'サーバーがオフラインか、Java版ポートに接続できません',
+            error: 'サーバーがオフラインか、すべてのポートに接続できません',
             updatedAt: new Date().toISOString()
         });
     }
+
+    const javaData = javaOk ? javaStatusRes.value : null;
+    const queryData = queryOk ? javaQueryRes.value : null;
+    const bedrockData = bedrockOk ? bedrockStatusRes.value : null;
+
+    const responseData = {
+        online: true,
+        host: TARGET_HOST,
+        java: javaOk ? {
+            online: true,
+            port: JAVA_PORT,
+            motd: javaData.motd,
+            version: javaData.version,
+            players: {
+                online: javaData.players.online,
+                max: javaData.players.max,
+                list: javaData.players.sample || []
+            },
+            mods: javaData.mods || [],
+            favicon: javaData.favicon || null,
+            latency: javaData.roundTripLatency,
+            rawResponse: javaData.rawResponse
+        } : { online: false, error: 'Java版ポート(SLP)から応答がありません' },
+        query: queryOk ? {
+            available: true,
+            software: queryData.software || null,
+            version: queryData.version || null,
+            plugins: queryData.plugins || [],
+            map: queryData.map || null,
+            gametype: queryData.gametype || null,
+            players: queryData.players.list || [],
+            hostIP: queryData.hostIP || null,
+            hostPort: queryData.hostPort || null
+        } : { available: false, reason: 'サーバー側でQueryが無効化されているか、ポートが閉じています' },
+        bedrock: bedrockOk ? {
+            online: true,
+            port: BEDROCK_PORT,
+            motd: bedrockData.motd,
+            version: bedrockData.version,
+            players: {
+                online: bedrockData.players.online,
+                max: bedrockData.players.max
+            },
+            gamemode: bedrockData.gamemode || null,
+            serverGUID: bedrockData.serverGUID || null
+        } : { online: false, error: '統合版ポート(UDP)から応答がありません' },
+        updatedAt: new Date().toISOString()
+    };
+
+    cache.set(cacheKey, responseData);
+    res.json({ cached: false, ...responseData });
 });
 
-// Renderは環境変数 PORT を自動で割り当てるため必ず process.env.PORT を使用
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
+    console.log(`Full status API running on port ${PORT});
 });
