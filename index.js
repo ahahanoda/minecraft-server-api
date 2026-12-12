@@ -8,7 +8,7 @@ const cache = new NodeCache({ stdTTL: 30 }); // 30秒キャッシュ
 
 app.use(cors());
 
-const TARGET_HOST = 'zonsurvival.ddns.net';
+const TARGET_HOST = 'zonsurvival.net';
 const JAVA_PORT = 25565;
 const BEDROCK_PORT = 19132;
 
